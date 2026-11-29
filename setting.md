@@ -17,7 +17,7 @@
 | `spinTime` / `delayBetweenReels` | `startSlotSpin` | 3000ms / 800ms | スロット回転時間と、リールごとの停止ずらし |
 | `spinCycles` | `startSlotSpin` | `20 + i*10` | リールごとの回転枚数 |
 | イージング | `startSlotSpin` | `cubic-bezier(0.1, 0.7, 0.1, 1.15)` | スロット停止時の動き |
-| バージョン表記 | `.version-display` (約217行) | `v1.15` | 更新時に手動で上げる |
+| バージョン表記 | `.version-display` (約217行) | `v1.16` | 更新時に手動で上げる |
 
 ### 外部CDN(ビルド不要・URL直指定)
 - Google Fonts: M PLUS Rounded 1c (500, 800)
@@ -128,8 +128,8 @@ Google Takeout の保存リストCSV(ヘッダー: タイトル/メモ/URL/タ�
 - 新形式キー(`AQ.` 始まり)・旧形式(`AIza`)・`key=` パラメータのいずれも、作業ツリー・git全履歴・公開CSVに存在しない。公開CSV(157行)にも含まれていない(画像は `lh3.googleusercontent.com` / `drive.google.com`)。
 - `spreadsheetUrl` は公開前提の読み取り専用URL。HTMLから書き込みは不可。
 - 注意: 公開CSVは誰でも取得できる。シートに個人情報・非公開メモを入れない。
-- 注意: `5w.code-workspace` にローカルの Dropbox パス(`../../Dropbox/data/!作業用`)がある(秘密ではないが公開不要なら除外を検討)。
-- 注意: `.gitignore` は現在 `.env` のみ。秘密ファイルを増やす場合は追記する。
+- `5w.code-workspace`(ローカルの Dropbox パスを含む)は `.gitignore` に追加し、追跡をやめた(ファイル自体はローカルに残る。過去のコミット履歴には残っている)。
+- 注意: `.gitignore` は `.env` と `*.code-workspace`。秘密ファイルを増やす場合は追記する。
 - 注意: `overview.md`・`setting.md`・`gas/` もキーの値を書かないこと(現状はキー名のみ)。
 
 ## 5. 既知の気になる点
@@ -140,7 +140,7 @@ Google Takeout の保存リストCSV(ヘッダー: タイトル/メモ/URL/タ�
 - 年齢列は `age_limit` に統一(シートJ列のヘッダーを `years` から書き換え)。
 
 未対応・要確認:
-- 公開CSVの1行(やすらぎのみち)で、写真が `写真なし` という文字列になっている。HTMLは画像として扱うため、壊れた画像が出る。メニュー「🖼 写真を探す」で写真を付けられる。HTML側で「`写真なし` は画像なし扱い(代替表示)」にする案(index.html)は未実装。
+- 公開CSVの1行(やすらぎのみち)で、写真が `写真なし` という文字列になっている。HTMLは画像として扱うため、壊れた画像が出る。メニュー「🖼 写真を探す」で写真を付けられる。HTML側は v1.16 で、`http(s)://` で始まらない画像欄(`写真なし` など)を画像なし扱いにして、カード・スロットの候補から外すようにした(対応済み)。
 - Places API は旧版(`place/nearbysearch`・`textsearch`・`details`・`photo`)を使っている。新規プロジェクトでは廃止の方向のため、将来動かなくなる可能性がある。移行は別タスク。
 - 同じ店でも地図のピンとGoogleの座標が `DUP_DISTANCE_M`(50m)以上ずれると、別の店として二重登録される(取り込みの重複判定)。
 - 取り込みの確認は、モックを使ったテスト(`node gas/test/run.js`)までで、実際のシートでの通し確認は未実施。

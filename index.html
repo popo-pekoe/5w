@@ -1,5 +1,5 @@
 <!-- ========================================== -->
-<!-- Version: 1.15 (あそぶ(play)タブ削除・お出かけを初期タブに) -->
+<!-- Version: 1.16 (v1.15: あそぶ(play)タブ削除・お出かけを初期タブに / v1.16: 写真なし等を画像扱いにしない・innerHTMLに入れる文字列をエスケープ) -->
 <!-- ========================================== -->
 <!DOCTYPE html>
 <html lang="ja">
@@ -212,7 +212,7 @@
         </div>
     </div>
 
-    <div class="version-display">v1.15</div>
+    <div class="version-display">v1.16</div>
 
 <script>
     const spreadsheetUrl = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vQERcgQgCQVotbFi5IGy_djP50D3c59AHsR6q5X2PE4Wzpeb8WDwiTvQV3kDF-Z7jFBnBhuxtu9CY7P/pub?output=csv';
@@ -259,6 +259,13 @@
         }
     }
 
+    // innerHTML に入れる文字列用のエスケープ(シートの値に < " などが入っても崩れないように)
+    function esc(s) {
+        return String(s == null ? '' : s)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
     function loadData() {
         const loadingEl = document.getElementById('loading');
         if (spreadsheetUrl.includes('ここにコピーしたURL')) {
@@ -274,7 +281,10 @@
             complete: function(results) {
                 try {
                     data = results.data.map((item, index) => {
-                        const images = item.img ? String(item.img).split(',') : [];
+                        // 「写真なし」「エラー…」などURLでないものは画像として扱わない
+                        const images = item.img
+                            ? String(item.img).split(',').map(s => s.trim()).filter(s => /^https?:\/\//i.test(s))
+                            : [];
                         const address = item.address ? String(item.address).trim() : '';
                         
                         let locations = [];
@@ -338,7 +348,7 @@
             
             const groupDiv = document.createElement('div');
             groupDiv.className = 'filter-group';
-            groupDiv.innerHTML = `<div class="filter-group-title">${r}</div>`;
+            groupDiv.innerHTML = `<div class="filter-group-title">${esc(r)}</div>`;
             
             const labelsDiv = document.createElement('div');
             labelsDiv.className = 'filter-labels';
@@ -346,7 +356,7 @@
             grouped[r].forEach(loc => {
                 const label = document.createElement('label');
                 label.className = 'filter-checkbox';
-                label.innerHTML = `<input type="checkbox" value="${loc}" onchange="updateLocationFilter(this)"> ${loc}`;
+                label.innerHTML = `<input type="checkbox" value="${esc(loc)}" onchange="updateLocationFilter(this)"> ${esc(loc)}`;
                 labelsDiv.appendChild(label);
             });
             
@@ -424,7 +434,7 @@
                 overlayHtml = `
                     <div class="restricted-overlay">
                         <i class="fa-solid fa-lock restricted-icon"></i>
-                        <span class="restricted-text">${minAge} さいから！</span>
+                        <span class="restricted-text">${esc(minAge)} さいから！</span>
                     </div>
                 `;
                 clickAction = ''; 
@@ -436,13 +446,13 @@
                 </button>
                 ${overlayHtml}
                 <div ${clickAction}>
-                    <img src="${thumbImg}" alt="${item.title}">
+                    <img src="${esc(thumbImg)}" alt="${esc(item.title)}">
                     <div class="card-info">
                         <div class="card-meta">
-                            ${item.category ? `<span class="card-category">${item.category}</span>` : ''}
-                            ${item.address ? `<span class="card-address"><i class="fa-solid fa-location-dot"></i> ${item.address}</span>` : ''}
+                            ${item.category ? `<span class="card-category">${esc(item.category)}</span>` : ''}
+                            ${item.address ? `<span class="card-address"><i class="fa-solid fa-location-dot"></i> ${esc(item.address)}</span>` : ''}
                         </div>
-                        <h3 class="card-title">${item.title}</h3>
+                        <h3 class="card-title">${esc(item.title)}</h3>
                     </div>
                 </div>
             `;
@@ -525,8 +535,8 @@
     function createReelItemHTML(item) {
         return `
             <div class="reel-item" data-id="${item.id}">
-                <img src="${item.images[0]}" alt="${item.title}">
-                <div class="reel-item-title">${item.title}</div>
+                <img src="${esc(item.images[0])}" alt="${esc(item.title)}">
+                <div class="reel-item-title">${esc(item.title)}</div>
             </div>
         `;
     }
