@@ -1,6 +1,6 @@
 // GAS(gas/Code.gs)のロジックを、Google側をモックにして確認するテスト。
 //   使い方: node gas/test/run.js     (Node.js のみ。外部ライブラリ・APIキーは不要)
-//   確認する内容: 登録時の重複/保留の判定 / 取り込み / 「取り込みを進める」の段階判定 / 作業シートの後片付け
+//   確認する内容: 登録時の重複/保留の判定 / 取り込み / 「取り込みを進める」の段階判定 / 作業シートの後片付け / 写真の保存先・タブ別フォルダの整理
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -19,6 +19,7 @@ class Sheet {
   insertColumnsAfter() {}
   setFrozenRows() {}
   clearContents() { this.g = []; }
+  appendRow(r) { this.g.push(r.slice()); }
   getRange(r, c, nr = 1, nc = 1) {
     const t = this;
     return {
@@ -59,6 +60,51 @@ const mk = (o) => {
 const fid = (x, name = 'n') => `https://www.google.com/maps/place/${name}/data=!4m2!3m1!1s0x1:0x${x}`;
 const dLat = (m) => m / 111320; // メートル → 緯度の度数
 
+// ---- ドライブのモック(フォルダの入れ子・移動・持ち主つき) ----
+//   newId(blob): createFile で作るファイルのID(例外を投げれば保存失敗)。drive.files / drive.folders で中身を確認できる
+function mockDrive(newId) {
+  const iter = (a) => { let i = 0; return { hasNext: () => i < a.length, next: () => a[i++] }; };
+  const folders = [], files = [];
+  let seq = 0;
+  const mkFolder = (name, parent) => {
+    const f = {
+      id: 'FD' + (seq++), name, parent, owner: 'me',
+      getId() { return this.id; }, getName() { return this.name; },
+      getOwner() { const e = this.owner; return { getEmail: () => e }; },
+      getFoldersByName: (n) => iter(folders.filter(x => x.parent === f && x.name === n)),
+      createFolder: (n) => mkFolder(n, f),
+      createFile: (blob) => addFile({ id: newId ? newId(blob) : 'NEW' + files.length, name: blob && blob.name, mime: 'image/jpeg' }, f),
+      getFiles: () => iter(files.filter(x => x.parents.includes(f)))
+    };
+    folders.push(f);
+    return f;
+  };
+  const addFile = (o, parent) => {
+    const file = Object.assign({ owner: 'me', trashed: false, mime: 'image/jpeg' }, o, {
+      parents: parent ? [parent] : [],
+      getId() { return this.id; }, getName() { return this.name; }, getMimeType() { return this.mime; },
+      isTrashed() { return this.trashed; }, setSharing() {},
+      getOwner() { const e = this.owner; return { getEmail: () => e }; },
+      getParents() { return iter(this.parents.slice()); },
+      moveTo(f) { if (this.failMove) throw new Error('move failed'); this.parents = [f]; }
+    });
+    files.push(file);
+    return file;
+  };
+  const myDrive = mkFolder('マイドライブ', null);
+  return {
+    files, folders, myDrive, addFile, mkFolder,
+    folderOf: (file) => file.parents.map(p => (p.parent && p.parent !== myDrive ? p.parent.name + '/' : '') + p.name).join(','),
+    Access: { ANYONE_WITH_LINK: 'A' }, Permission: { VIEW: 'V' },
+    getRootFolder: () => myDrive,
+    getFoldersByName: (n) => iter(folders.filter(x => x.parent === myDrive && x.name === n)),
+    createFolder: (n) => mkFolder(n, myDrive),
+    getFolderById: (id) => { const f = folders.find(x => x.id === id); if (!f) throw new Error('not found'); return f; },
+    getFileById: (id) => { const f = files.find(x => x.id === id); if (!f) throw new Error('not found'); return f; }
+  };
+}
+const thumb = (id) => 'https://drive.google.com/thumbnail?sz=w800&id=' + id;
+
 // ---- GAS 環境をモックにして Code.gs を読み込む ----
 function load(sheets, ui = {}) {
   const log = [];
@@ -73,7 +119,7 @@ function load(sheets, ui = {}) {
       flush() {},
       newDataValidation: () => ({ requireValueInList: () => ({ build: () => ({}) }) }),
       getUi: () => { if (ui.noUi) throw new Error('Cannot call SpreadsheetApp.getUi() from this context.'); return {
-        alert: (t) => { log.push('alert:' + t); return ui.answer || 'YES'; },
+        alert: (t, m) => { log.push('alert:' + t); if (typeof m === 'string') log.push('alertBody:' + m); return ui.answer || 'YES'; },
         showModalDialog: (out, title) => { log.push('dialog:' + title); log.html = out.html; },
         ButtonSet: { YES_NO: 1, OK: 0 }, Button: { YES: 'YES' }
       }; }
@@ -87,6 +133,7 @@ function load(sheets, ui = {}) {
       fetchAll: (reqs) => reqs.map(q => ui.fetch(q.url, q))
     },
     DriveApp: ui.drive || {},
+    Session: { getEffectiveUser: () => ({ getEmail: () => 'me' }) },
     HtmlService: { createHtmlOutput: h => ({ html: h, setWidth() { return this; }, setHeight() { return this; } }) },
     Browser: { msgBox: m => log.push('msg:' + m) },
     hooks: ui.hooks || null
@@ -95,7 +142,7 @@ function load(sheets, ui = {}) {
     ? Object.keys(ui.hooks).map(k => `${k}=hooks.${k};`).join('\n')
     : '';
   const fn = new Function(...Object.keys(env),
-    SRC + '\n' + stubs + '\nreturn {registerFromSorting, importSavedList, importWizard, clearWorkSheets, findImageCandidates, saveSelectedImages, extractImageUrls_, resolveUrl_, openPhotoPicker, buildPhotoPickerHtml_, restoreCommentsFromImport, joinComment_, migratePhotosToDrive, fetchPlaceData};');
+    SRC + '\n' + stubs + '\nreturn {registerFromSorting, importSavedList, importWizard, clearWorkSheets, findImageCandidates, saveSelectedImages, extractImageUrls_, resolveUrl_, openPhotoPicker, buildPhotoPickerHtml_, restoreCommentsFromImport, joinComment_, migratePhotosToDrive, fetchPlaceData, organizePhotosByType, onFormSubmit};');
   return { api: fn(...Object.values(env)), log };
 }
 
@@ -261,12 +308,8 @@ test('写真: 候補の取得(ドライブのリンク・画像そのもの・HT
 });
 
 test('写真: 選んだ画像をドライブに保存し、画像欄とstatusを更新する(置き換え/追加)', () => {
-  const files = [];
-  const drive = {
-    Access: { ANYONE_WITH_LINK: 'A' }, Permission: { VIEW: 'V' },
-    getFoldersByName: () => ({ hasNext: () => false }),
-    createFolder: () => ({ createFile: (blob) => { const f = { id: 'FILE' + files.length, name: blob.name, setSharing() {}, getId() { return this.id; } }; files.push(f); return f; } })
-  };
+  let n = 0;
+  const drive = mockDrive(() => 'FILE' + (n++));
   const blobOf = (type, size) => ({ getContentType: () => type, getBytes: () => new Array(size), setName(n) { this.name = n; }, get name() { return this._n; }, set name(v) { this._n = v; } });
   const fetch = (u) => {
     if (u.includes('ok')) return { getResponseCode: () => 200, getBlob: () => blobOf('image/jpeg', 20000) };
@@ -281,6 +324,7 @@ test('写真: 選んだ画像をドライブに保存し、画像欄とstatusを
   assert.strictEqual(r.failed.length, 3);
   assert.strictEqual(sort.g[1][2], 'https://drive.google.com/thumbnail?sz=w800&id=FILE0');
   assert.strictEqual(sort.g[1][11], '成功(写真を手動で追加)'); // 「失敗」で始まらない → ③で消されない
+  assert.strictEqual(drive.folderOf(drive.files[0]), 'えらんで_写真/eat_out', '行のtypeのフォルダに保存');
   // 追加モード
   const r2 = api.saveSelectedImages('仕分け', 2, ['https://x.com/ok2.jpg'], 'append');
   assert.strictEqual(sort.g[1][2].split(',').length, 2);
@@ -355,12 +399,9 @@ test('写真移行: lh3のURLをドライブに保存して置き換え、消え
     if (u.includes('/busy')) return { getResponseCode: () => 503 };
     return { getResponseCode: () => 200, getBlob: () => big('image/jpeg') };
   };
-  const files = [];
-  const drive = {
-    Access: { ANYONE_WITH_LINK: 1 }, Permission: { VIEW: 1 },
-    getFoldersByName: () => ({ hasNext: () => false }),
-    createFolder: () => ({ createFile: (blob) => { const f = { id: 'F' + files.length, setSharing() {}, getId() { return this.id; } }; files.push(f); return f; } })
-  };
+  let n = 0;
+  const drive = mockDrive(() => 'F' + (n++));
+  const files = drive.files;
   const main = new Sheet('シート1', [H,
     mk({ type: 'go_out', title: 'A', img: [G('ok1'), G('gone1'), 'https://drive.google.com/thumbnail?sz=w800&id=KEEP', G('ok2')].join(','), status: '成功' }), // 1,2,4番目だけ対象
     mk({ type: 'go_out', title: 'B', img: [G('gone2'), G('gone3')].join(','), status: '成功' }),                                                           // 全部消えた
@@ -378,6 +419,7 @@ test('写真移行: lh3のURLをドライブに保存して置き換え、消え
   assert.strictEqual(main.g[5][2], '写真なし');
   assert.strictEqual(sort.g[1][2], 'https://drive.google.com/thumbnail?sz=w800&id=F2');
   assert.strictEqual(files.length, 3);
+  assert.deepStrictEqual(files.map(drive.folderOf), ['えらんで_写真/go_out', 'えらんで_写真/go_out', 'えらんで_写真'], 'typeのフォルダ(typeが空の仕分けの行は直下)');
   assert.ok(log.some(l => l.startsWith('msg:移行 3枚 / 消えていた 3枚 / 一時エラー 1枚 / 残り 1行')), log.join('|'));
 });
 
@@ -387,11 +429,7 @@ test('写真移行: ドライブの容量不足・1日の上限は見分けて�
   const fetch = () => ({ getResponseCode: () => 200, getBlob: blob });
   for (const [errMsg, expect] of [['Exception: Not enough storage space', 'ドライブの容量が足りません'], ['Service invoked too many times for one day: drive.', '1日の上限']]) {
     let made = 0, triggers = 0;
-    const drive = {
-      Access: { ANYONE_WITH_LINK: 1 }, Permission: { VIEW: 1 },
-      getFoldersByName: () => ({ hasNext: () => false }),
-      createFolder: () => ({ createFile: () => { if (made++ >= 1) throw new Error(errMsg); return { setSharing() {}, getId: () => 'OKF' }; } })
-    };
+    const drive = mockDrive(() => { if (made++ >= 1) throw new Error(errMsg); return 'OKF'; });
     const main = new Sheet('シート1', [H,
       mk({ type: 'go_out', title: 'A', img: G('a') + ',' + G('b'), status: '成功' }),
       mk({ type: 'go_out', title: 'B', img: G('c'), status: '成功' })]);
@@ -414,21 +452,18 @@ test('新規取得: Places の写真をその場でドライブに保存(失敗�
     if (u.includes('googleusercontent.com')) return failImage && u.includes('R2') ? { getResponseCode: () => 503 } : { getResponseCode: () => 200, getBlob: big };
     return js({});
   };
-  const mkDrive = (files) => ({
-    Access: { ANYONE_WITH_LINK: 1 }, Permission: { VIEW: 1 },
-    getFoldersByName: () => ({ hasNext: () => false }),
-    createFolder: () => ({ createFile: () => { const f = { id: 'D' + files.length, setSharing() {}, getId() { return this.id; } }; files.push(f); return f; } })
-  });
   const run = (failImage) => {
-    const files = [];
+    let n = 0;
+    const drive = mockDrive(() => 'D' + (n++));
     const main = new Sheet('シート1', [H, mk({ type: 'go_out', title: '公園', map_url: 'https://www.google.com/maps/place/x/@35,139,15z' })]);
-    const { api } = load({ 'シート1': main }, { fetch: fetchFor(failImage), drive: mkDrive(files) });
+    const { api } = load({ 'シート1': main }, { fetch: fetchFor(failImage), drive });
     api.fetchPlaceData();
-    return { img: main.g[1][2], status: main.g[1][11], files };
+    return { img: main.g[1][2], status: main.g[1][11], files: drive.files.map(drive.folderOf) };
   };
   const ok = run(false);
   assert.strictEqual(ok.img, 'https://drive.google.com/thumbnail?sz=w800&id=D0,https://drive.google.com/thumbnail?sz=w800&id=D1,https://drive.google.com/thumbnail?sz=w800&id=D2');
   assert.strictEqual(ok.status, '成功');
+  assert.deepStrictEqual(ok.files, ['えらんで_写真/go_out', 'えらんで_写真/go_out', 'えらんで_写真/go_out']);
   // 2枚目の保存に失敗 → その1枚だけGoogleのURLのまま(あとで移行メニューで拾える)
   const part = run(true);
   assert.strictEqual(part.img, 'https://drive.google.com/thumbnail?sz=w800&id=D0,https://lh3.googleusercontent.com/grass-cs/R2=s1600-w800,https://drive.google.com/thumbnail?sz=w800&id=D1');
@@ -437,11 +472,7 @@ test('新規取得: Places の写真をその場でドライブに保存(失敗�
 test('写真移行: トリガー(画面なし)実行でも動く・開始時に保険のトリガーを予約する', () => {
   const G = 'https://lh3.googleusercontent.com/grass-cs/ok1=s1600-w800';
   const blob = () => ({ getContentType: () => 'image/jpeg', getBytes: () => new Array(20000), setName() {} });
-  const drive = {
-    Access: { ANYONE_WITH_LINK: 1 }, Permission: { VIEW: 1 },
-    getFoldersByName: () => ({ hasNext: () => false }),
-    createFolder: () => ({ createFile: () => ({ setSharing() {}, getId: () => 'BG1' }) })
-  };
+  const drive = mockDrive(() => 'BG1');
   const main = new Sheet('シート1', [H, mk({ type: 'go_out', title: 'A', img: G, status: '成功' })]);
   const { api, log } = load({ 'シート1': main }, { fetch: () => ({ getResponseCode: () => 200, getBlob: blob }), drive, noUi: true });
   api.migratePhotosToDrive(true); // migratePhotosContinue と同じ呼び方
@@ -456,6 +487,117 @@ test('写真移行: 対象がなければ何もしない', () => {
   api.migratePhotosToDrive();
   assert.ok(log.some(l => l.includes('移行する写真')));
   assert.strictEqual(main.g[1][2], 'https://drive.google.com/thumbnail?sz=w800&id=X');
+});
+
+// ================= 写真をタブ別フォルダに整理 =================
+// えらんで_写真(直下に古い写真)・フォームのアップロード先・マイドライブ直下・他の人のファイル が混ざった状態を作る
+function organizeFixture() {
+  const drive = mockDrive();
+  const root = drive.mkFolder('えらんで_写真', drive.myDrive);
+  const form = drive.mkFolder('写真 (File responses)', drive.myDrive);
+  const goOut = drive.mkFolder('go_out', root);                         // 一部だけ整理済み
+  const f = (id, parent, extra) => drive.addFile(Object.assign({ id, name: id + '.jpg' }, extra || {}), parent);
+  f('A1_0123456789', root); f('A2_0123456789', root); f('A3_0123456789', goOut);                       // go_out の行(A3は整理済み)
+  f('B1_0123456789', form);                                                       // eat の行(フォームから)
+  f('C1_0123456789', drive.myDrive);                                              // lunch の行(マイドライブ直下にある)
+  f('U1_0123456789', root); f('U2_0123456789', form);                                        // どの行からも使われていない
+  f('U3_0123456789', drive.myDrive);                                              // 使われていないが、マイドライブ直下なので触らない
+  f('DOC_0123456789', form, { mime: 'application/pdf' });                         // 画像でないので触らない
+  f('OTHER_0123456789', form, { owner: 'someone' });                              // 他の人の画像(参照あり)
+  f('S1_0123456789', root);                                                       // 仕分けの type が空の行
+  f('S2_0123456789', root);                                                       // 仕分けの eat_out の行(シート1では type 空)
+  const shared = drive.mkFolder('家族のアルバム(共有)', drive.myDrive); shared.owner = 'someone';
+  f('P1_0123456789', shared); f('P2_0123456789', shared);                        // 他の人のフォルダ: P1は使われている(移す)・P2は未使用でも触らない
+  const main = new Sheet('シート1', [H,
+    mk({ type: 'go_out', title: 'あ', img: [thumb('A1_0123456789'), thumb('A2_0123456789'), thumb('A3_0123456789')].join(',') }),
+    mk({ type: 'eat', title: 'い', img: 'https://drive.google.com/open?id=B1_0123456789' }),
+    mk({ type: 'lunch', title: 'う', img: thumb('C1_0123456789') + ',https://example.com/x.jpg' }),
+    mk({ type: 'eat', title: 'え', img: thumb('A1_0123456789') }),                 // 同じ画像 → 最初の go_out
+    mk({ type: 'eat_out', title: 'お', img: thumb('OTHER_0123456789') + ',' + thumb('GONE_0123456789') }),
+    mk({ type: '', title: 'か', img: thumb('S2_0123456789') }),
+    mk({ type: 'other', title: 'け', img: thumb('P1_0123456789') })]);
+  const sort = new Sheet('仕分け', [HS,
+    mk({ type: '', title: 'き', img: thumb('S1_0123456789') }),
+    mk({ type: 'eat_out', title: 'く', img: thumb('S2_0123456789') })]);
+  return { drive, main, sort, byId: (id) => drive.folderOf(drive.files.find(x => x.id === id)) };
+}
+
+test('写真の整理: 確認画面で「いいえ」なら何も動かさず、フォルダも作らない', () => {
+  const fx = organizeFixture();
+  const before = fx.drive.files.map(fx.drive.folderOf);
+  const nFolders = fx.drive.folders.length;
+  const { api, log } = load({ 'シート1': fx.main, '仕分け': fx.sort }, { drive: fx.drive, answer: 'NO' });
+  api.organizePhotosByType();
+  assert.deepStrictEqual(fx.drive.files.map(fx.drive.folderOf), before);
+  assert.strictEqual(fx.drive.folders.length, nFolders);
+  const body = log.find(l => l.startsWith('alertBody:'));
+  assert.ok(body.includes('go_out 2枚 / eat_out 1枚 / eat 1枚 / lunch 1枚 / other 1枚'), body);
+  assert.ok(body.includes('【未使用へ移動】2枚'), body);
+  assert.ok(body.includes('えらんで_写真: 1枚') && body.includes('写真 (File responses): 1枚'), body);
+  assert.ok(body.includes('すでに正しい場所 1枚 / typeが空の行の画像 1枚 / 自分のファイルでない 1枚 / 見つからない・ゴミ箱 1枚'), body);
+});
+
+test('写真の整理: 「はい」でタブ別・未使用へ移し、シートは書き換えない', () => {
+  const fx = organizeFixture();
+  const imgs = fx.main.g.map(r => r[2]).concat(fx.sort.g.map(r => r[2]));
+  const { api, log } = load({ 'シート1': fx.main, '仕分け': fx.sort }, { drive: fx.drive, answer: 'YES' });
+  api.organizePhotosByType();
+  const want = {
+    'A1_0123456789': 'えらんで_写真/go_out', 'A2_0123456789': 'えらんで_写真/go_out', 'A3_0123456789': 'えらんで_写真/go_out',
+    'B1_0123456789': 'えらんで_写真/eat', 'C1_0123456789': 'えらんで_写真/lunch', 'S2_0123456789': 'えらんで_写真/eat_out',
+    'U1_0123456789': 'えらんで_写真/未使用', 'U2_0123456789': 'えらんで_写真/未使用',
+    'P1_0123456789': 'えらんで_写真/other', 'P2_0123456789': '家族のアルバム(共有)',
+    'U3_0123456789': 'マイドライブ', 'DOC_0123456789': '写真 (File responses)', 'OTHER_0123456789': '写真 (File responses)', 'S1_0123456789': 'えらんで_写真'
+  };
+  for (const id of Object.keys(want)) assert.strictEqual(fx.byId(id), want[id], id);
+  assert.deepStrictEqual(fx.main.g.map(r => r[2]).concat(fx.sort.g.map(r => r[2])), imgs, 'シートは変えない');
+  assert.ok(log.some(l => l.startsWith('msg:移動 8枚 / 移動できなかった 0枚 / 残り 0枚')), log.join('|'));
+  assert.ok(!log.some(l => l.endsWith(':60000')), '終わったので続き実行は作らない');
+  // 2回目は何もしない
+  const { api: api2, log: log2 } = load({ 'シート1': fx.main, '仕分け': fx.sort }, { drive: fx.drive });
+  api2.organizePhotosByType();
+  assert.ok(log2.some(l => l.startsWith('alertBody:移動するものはありませんでした')), log2.join('|'));
+});
+
+test('写真の整理: 移動に失敗したものは数えて、他は続ける', () => {
+  const fx = organizeFixture();
+  fx.drive.files.find(x => x.id === 'A2_0123456789').failMove = true;
+  const { api, log } = load({ 'シート1': fx.main, '仕分け': fx.sort }, { drive: fx.drive });
+  const original = console.error; console.error = () => {};
+  try { api.organizePhotosByType(); } finally { console.error = original; }
+  assert.strictEqual(fx.byId('A2_0123456789'), 'えらんで_写真');
+  assert.strictEqual(fx.byId('B1_0123456789'), 'えらんで_写真/eat');
+  assert.ok(log.some(l => l.startsWith('msg:移動 7枚 / 移動できなかった 1枚')), log.join('|'));
+});
+
+test('写真の整理: 確認画面を待つ間にシートで使われ始めた画像は「未使用」へ動かさない', () => {
+  const fx = organizeFixture();
+  const { api, log } = load({ 'シート1': fx.main, '仕分け': fx.sort }, { drive: fx.drive });
+  // 確認画面の間に U1 がシートに追加されたことにする
+  const origLog = log.push.bind(log);
+  log.push = (x) => { if (String(x).startsWith('alertBody:')) fx.main.g.push(mk({ type: '', title: 'こ', img: thumb('U1_0123456789') })); return origLog(x); };
+  api.organizePhotosByType();
+  assert.strictEqual(fx.byId('U1_0123456789'), 'えらんで_写真');
+  assert.strictEqual(fx.byId('U2_0123456789'), 'えらんで_写真/未使用');
+  assert.ok(log.some(l => l.includes('使われ始めたので未使用へ動かさなかった 1枚')), log.join('|'));
+});
+
+test('写真の整理: ③の登録・フォーム送信でも、画像をtypeのフォルダへ移す', () => {
+  const drive = mockDrive();
+  const root = drive.mkFolder('えらんで_写真', drive.myDrive);
+  const form = drive.mkFolder('写真 (File responses)', drive.myDrive);
+  drive.addFile({ id: 'R1_0123456789', name: 'r1.jpg' }, root);
+  drive.addFile({ id: 'FM1_0123456789', name: 'fm1.jpg' }, form);
+  const main = new Sheet('シート1', [H]);
+  const sort = new Sheet('仕分け', [HS, mk({ type: 'go_out', title: '新しい公園', img: thumb('R1_0123456789'), map_url: fid('r1'), status: '成功', lat: 35, lng: 139 })]);
+  const { api } = load({ 'シート1': main, '仕分け': sort }, { drive });
+  api.registerFromSorting();
+  assert.strictEqual(sort.g[1][14], '登録済');
+  assert.strictEqual(drive.folderOf(drive.files.find(x => x.id === 'R1_0123456789')), 'えらんで_写真/go_out');
+
+  api.onFormSubmit({ namedValues: { '種類': ['🍱 昼食'], 'なまえ': ['おにぎり'], '写真': ['https://drive.google.com/open?id=FM1_0123456789'] } });
+  assert.strictEqual(main.g[main.g.length - 1][2], thumb('FM1_0123456789'));
+  assert.strictEqual(drive.folderOf(drive.files.find(x => x.id === 'FM1_0123456789')), 'えらんで_写真/lunch');
 });
 
 // ================= 自動取得のエラー処理 =================

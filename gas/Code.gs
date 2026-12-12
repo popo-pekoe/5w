@@ -1,4 +1,4 @@
-// GAS Version 1.46 (v1.46: 「その他」タブ(type=other)を追加 / v1.45: 写真移行の続き実行が動かない不具合(トリガーでgetUiを呼んでいた)を修正・6分で強制終了されても続くよう先に予約・着手を止める時間を短縮 / v1.44: 写真保存(v1.41〜v1.43)とGeocoding修正を統合 / v1.41: Geocodingの拒否で取得全体を止めない(リモート側) / 写真v1.43: 新規取得の写真をその場でドライブに保存(URL失効対策・枚数は PLACE_PHOTO_COUNT) / 写真v1.42: 写真移行でドライブ容量不足・1日の上限を見分けて即停止 / 写真v1.41: Google写真URLをドライブへ移行 / v1.36: 仕分けシート・2段階の取り込み・座標(lat/lng)による重複判定 / v1.37: 距離50m(ID一致も距離で判定)・作業シートを空にするメニュー / v1.38: 取り込みを進める(途中なら続きから) / v1.39: 写真を探す(URLから画像の候補を選んで保存) / v1.40: メモとコメントを両方残す・コメント補完)
+// GAS Version 1.47 (v1.47: 写真をタブ別フォルダ(えらんで_写真/<type>)に保存・「写真をタブ別フォルダに整理」メニュー / v1.46: 「その他」タブ(type=other)を追加 / v1.45: 写真移行の続き実行が動かない不具合(トリガーでgetUiを呼んでいた)を修正・6分で強制終了されても続くよう先に予約・着手を止める時間を短縮 / v1.44: 写真保存(v1.41〜v1.43)とGeocoding修正を統合 / v1.41: Geocodingの拒否で取得全体を止めない(リモート側) / 写真v1.43: 新規取得の写真をその場でドライブに保存(URL失効対策・枚数は PLACE_PHOTO_COUNT) / 写真v1.42: 写真移行でドライブ容量不足・1日の上限を見分けて即停止 / 写真v1.41: Google写真URLをドライブへ移行 / v1.36: 仕分けシート・2段階の取り込み・座標(lat/lng)による重複判定 / v1.37: 距離50m(ID一致も距離で判定)・作業シートを空にするメニュー / v1.38: 取り込みを進める(途中なら続きから) / v1.39: 写真を探す(URLから画像の候補を選んで保存) / v1.40: メモとコメントを両方残す・コメント補完)
 // v1.34: 座標を地図の表示中心ではなく場所のピンから取得
 //
 // 取り込みの流れ:
@@ -47,6 +47,7 @@ function onOpen() {
     .addItem('📝 コメント補完(取り込み元のメモ+コメント)', 'restoreCommentsFromImport')
     .addSeparator()
     .addItem('🧹 作業シートを空にする(取り込み・仕分け)', 'clearWorkSheets')
+    .addItem('🗂 写真をタブ別フォルダに整理', 'organizePhotosByType')
     .addToUi();
 }
 
@@ -413,7 +414,7 @@ function processRow_(sheet, row, r, apiKey, cx) {
       if (!finalImageUrl) continue;
       // Googleの写真URLは一定期間で変わる/切れるため、その場でドライブに保存してそのURLを使う(Photo APIの追加呼び出しはなし)。
       // 保存できなかったとき(容量不足など)は、従来どおりGoogleのURLを入れておく(後で「写真をドライブへ移行」で保存できる)
-      photoUrls.push(savePhotoUrlToDrive_(finalImageUrl, (cleanName || title || '写真') + '_' + (p + 1)) || finalImageUrl);
+      photoUrls.push(savePhotoUrlToDrive_(finalImageUrl, (cleanName || title || '写真') + '_' + (p + 1), type) || finalImageUrl);
     }
   }
 
@@ -811,6 +812,8 @@ function registerFromSorting() {
     }
     sort.getRange(2, COL.REG, regs.length, 1).setValues(regs);
     SpreadsheetApp.flush();
+    // 登録を確定してから、仕分けの段階(typeが空)で保存した写真を、登録したtypeのフォルダへ移す(失敗しても登録には影響しない)
+    newRows.forEach(r => moveImagesToTypeFolder_(r[COL.IMG - 1], r[COL.TYPE - 1]));
     message = `登録 ${nReg}件 / 重複 ${nDup}件 / 保留 ${nHold}件(「仕分け」の登録状態列を確認)`;
   } finally {
     lock.releaseLock();
@@ -950,7 +953,7 @@ function clearWorkSheets() {
 // ==========================================
 // 🖼 写真を探す(URLのページから画像の候補を集め、選んだものをドライブに保存して画像欄に入れる)
 //   使い方: 「シート1」か「仕分け」で行を選ぶ → メニュー → URL(店の公式サイト・ブログ・画像のURL・ドライブの共有リンク)を入れる
-//           → 候補から選ぶ → 保存。ドライブの「えらんで_写真」フォルダに保存し、サムネイルURLを画像欄(C列)に書く。
+//           → 候補から選ぶ → 保存。ドライブの「えらんで_写真/<type>」フォルダに保存し、サムネイルURLを画像欄(C列)に書く。
 //   ※ 画像を読み込むのにJavaScriptが必要なページ(SNSなど)・ログインが必要なページ・ボット対策のあるページは、候補が出ないことがある。
 //   ※ 他サイトの画像の保存・公開には著作権の問題がある。店の公式サイトや自分で撮った写真を使うこと。
 // ==========================================
@@ -1092,9 +1095,80 @@ function findImageCandidates(pageUrl) {
   return list;
 }
 
-function getPhotoFolder_() {
-  const it = DriveApp.getFoldersByName(PHOTO_FOLDER_NAME);
-  return it.hasNext() ? it.next() : DriveApp.createFolder(PHOTO_FOLDER_NAME);
+// 写真の保存先: えらんで_写真/<type>(v1.47〜)。typeが空・不明なら えらんで_写真 の直下。無ければ作る
+const photoFolderCache_ = {}; // type(直下は '') → フォルダ。1回の実行の中だけ使う
+function getPhotoFolder_(type) {
+  const t = String(type || '').trim();
+  const key = TYPE_LIST.indexOf(t) >= 0 ? t : '';
+  if (photoFolderCache_[key]) return photoFolderCache_[key];
+  if (!photoFolderCache_['']) {
+    const it = DriveApp.getFoldersByName(PHOTO_FOLDER_NAME);
+    photoFolderCache_[''] = it.hasNext() ? it.next() : DriveApp.createFolder(PHOTO_FOLDER_NAME);
+  }
+  if (key) photoFolderCache_[key] = getChildFolder_(photoFolderCache_[''], key);
+  return photoFolderCache_[key];
+}
+
+function findChildFolder_(parent, name) {
+  const it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : null;
+}
+
+function getChildFolder_(parent, name) {
+  return findChildFolder_(parent, name) || parent.createFolder(name);
+}
+
+function parentFolders_(file) {
+  const out = [];
+  const it = file.getParents();
+  while (it.hasNext()) out.push(it.next());
+  return out;
+}
+
+// 自分(スクリプトを実行しているアカウント)のファイルか。共有されたファイルは動かさない
+let myEmailCache_ = '';
+function isMine_(file) {
+  try {
+    if (!myEmailCache_) myEmailCache_ = Session.getEffectiveUser().getEmail();
+    const owner = file.getOwner();
+    return !!owner && !!myEmailCache_ && owner.getEmail() === myEmailCache_;
+  } catch (e) {
+    return false;
+  }
+}
+
+// ドライブのファイルを type のフォルダへ移す。ファイルIDは変わらないので、画像欄のURLはそのまま使える(共有は付け直す)。
+//   動かさないもの: typeが空・不明 / 自分のファイルでない / ゴミ箱 / すでにそのフォルダにある。例外は出さない
+function moveFileToTypeFolder_(file, type) {
+  const t = String(type || '').trim();
+  if (TYPE_LIST.indexOf(t) < 0) return false;
+  try {
+    if (file.isTrashed() || !isMine_(file)) return false;
+    const folder = getPhotoFolder_(t);
+    if (parentFolders_(file).some(p => p.getId() === folder.getId())) return false;
+    file.moveTo(folder);
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); // 元のフォルダから受け継いでいた共有が外れても、画面に出るように付け直す
+    return true;
+  } catch (e) {
+    console.error(String(e));
+    return false;
+  }
+}
+
+// 画像欄(カンマ区切り)のうち、ドライブの画像を type のフォルダへ移す。移した枚数を返す
+function moveImagesToTypeFolder_(img, type) {
+  if (TYPE_LIST.indexOf(String(type || '').trim()) < 0) return 0;
+  let n = 0;
+  String(img || '').split(',').forEach(u => {
+    const id = extractDriveId_(u.trim());
+    if (!id) return;
+    try {
+      if (moveFileToTypeFolder_(DriveApp.getFileById(id), type)) n++;
+    } catch (e) {
+      console.error(String(e));
+    }
+  });
+  return n;
 }
 
 // ダイアログから呼ばれる: 選んだ画像をドライブに保存し、画像欄(C列)に書く
@@ -1112,7 +1186,7 @@ function saveSelectedImages(sheetName, row, urls, mode) {
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
     if (!sheet) throw new Error('シートが見つかりません。');
     const title = String(sheet.getRange(row, COL.TITLE).getValue() || '写真');
-    const folder = getPhotoFolder_();
+    const folder = getPhotoFolder_(sheet.getRange(row, COL.TYPE).getValue());
 
     const saved = [];
     const failed = [];
@@ -1180,26 +1254,24 @@ function driveFatalKind_(e) {
   return '';
 }
 
-// 画像のblobを検査してドライブに保存し、サムネイルURLを返す。画像として不適切なら ''(ドライブ側の例外はそのまま投げる)
-let photoFolderCache_ = null;
-function storeBlobInDrive_(blob, baseName) {
+// 画像のblobを検査してドライブ(typeのフォルダ)に保存し、サムネイルURLを返す。画像として不適切なら ''(ドライブ側の例外はそのまま投げる)
+function storeBlobInDrive_(blob, baseName, type) {
   const ct = String(blob.getContentType() || '').toLowerCase();
   const size = blob.getBytes().length;
   if (ct.indexOf('image/') !== 0 || size < PHOTO_MIN_BYTES || size > PHOTO_MAX_BYTES) return '';
   const ext = (ct.split('/')[1] || 'jpg').replace(/[^a-z0-9]/g, '').replace('jpeg', 'jpg');
   blob.setName(`${baseName}_${Date.now()}.${ext}`);
-  if (!photoFolderCache_) photoFolderCache_ = getPhotoFolder_();
-  const file = photoFolderCache_.createFile(blob);
+  const file = getPhotoFolder_(type).createFile(blob);
   file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
   return driveThumb_(file.getId());
 }
 
 // URLの画像を取得してドライブに保存し、サムネイルURLを返す。失敗したら ''(例外は出さない)
-function savePhotoUrlToDrive_(url, baseName) {
+function savePhotoUrlToDrive_(url, baseName, type) {
   try {
     const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true, headers: { 'User-Agent': FETCH_UA } });
     if (res.getResponseCode() >= 400) return '';
-    return storeBlobInDrive_(res.getBlob(), baseName);
+    return storeBlobInDrive_(res.getBlob(), baseName, type);
   } catch (e) {
     console.error(String(e)); // URL等が混ざりうるのでシートには書かない
     return '';
@@ -1227,7 +1299,7 @@ function countGooglePhotoRows_() {
 }
 
 // 1行ぶんの移行。{img: 新しい画像欄, saved, dead, transient} を返す。ここでは書き込まない
-function migrateRowPhotos_(folder, title, img) {
+function migrateRowPhotos_(type, title, img) {
   const urls = String(img || '').split(',').map(x => x.trim()).filter(Boolean);
   const targets = [];
   urls.forEach((u, i) => { if (isGooglePhotoUrl_(u)) targets.push(i); });
@@ -1250,7 +1322,7 @@ function migrateRowPhotos_(folder, title, img) {
       const code = res.getResponseCode();
       if (DEAD_HTTP_CODES.indexOf(code) >= 0) { drop[idx] = true; dead++; return; }
       if (code >= 400) { transient++; return; }
-      const thumb = storeBlobInDrive_(res.getBlob(), `${title}_${idx + 1}`);
+      const thumb = storeBlobInDrive_(res.getBlob(), `${title}_${idx + 1}`, type);
       if (!thumb) { transient++; return; }
       out[idx] = thumb;
       saved++;
@@ -1267,8 +1339,6 @@ function migrateRowPhotos_(folder, title, img) {
 
 function migrateSheets_(start) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const folder = getPhotoFolder_();
-  photoFolderCache_ = folder;
   const total = { saved: 0, dead: 0, transient: 0 };
   let timedOut = false, aborted = false, streak = 0, fatal = '';
 
@@ -1283,7 +1353,7 @@ function migrateSheets_(start) {
       if (Date.now() - start > MIGRATE_TIME_LIMIT_MS) { timedOut = true; break; }
 
       const row = i + 2;
-      const r = migrateRowPhotos_(folder, String(data[i][COL.TITLE - 1] || '写真'), img);
+      const r = migrateRowPhotos_(data[i][COL.TYPE - 1], String(data[i][COL.TITLE - 1] || '写真'), img);
       total.saved += r.saved; total.dead += r.dead; total.transient += r.transient;
 
       if (r.saved > 0 || r.dead > 0) {
@@ -1314,7 +1384,7 @@ function migratePhotosToDrive(isBackground) {
     const n = countGooglePhotoRows_();
     if (n === 0) { Browser.msgBox('移行する写真(Googleの写真URL)はありませんでした。'); return; }
     const ans = ui.alert('📦 写真をドライブへ移行',
-      `Googleの写真URLが残っている行: ${n}行\n\n画像をドライブ(「${PHOTO_FOLDER_NAME}」フォルダ)に保存し、画像欄をドライブのURLに置き換えます。\n・Places APIは使いません(追加料金なし)\n・すでに消えているURLは外します(全部消えた行は「写真なし」)\n・6分を超えるぶんは、自動で続きを実行します\n\n始めますか？`,
+      `Googleの写真URLが残っている行: ${n}行\n\n画像をドライブ(「${PHOTO_FOLDER_NAME}」のタブ別フォルダ)に保存し、画像欄をドライブのURLに置き換えます。\n・Places APIは使いません(追加料金なし)\n・すでに消えているURLは外します(全部消えた行は「写真なし」)\n・6分を超えるぶんは、自動で続きを実行します\n\n始めますか？`,
       ui.ButtonSet.YES_NO);
     if (ans !== ui.Button.YES) return;
   }
@@ -1363,6 +1433,239 @@ function migratePhotosToDrive(isBackground) {
   }
 }
 
+
+// ==========================================
+// 🗂 写真をタブ別フォルダに整理(v1.47)
+//   シート1・仕分けの画像欄が指しているドライブの画像を「えらんで_写真/<type>」へ移す。
+//   どの行からも参照されていない画像は「えらんで_写真/未使用」へ移す。
+//   ファイルIDは移動で変わらないので、シートは書き換えない(画像欄のURLはそのまま使える)。
+//   使われている画像は、移動後に「リンクを知っている全員が閲覧可」を付け直す(元のフォルダから受け継いだ共有が外れても表示できるように)。
+//   未使用を探す範囲: えらんで_写真(直下とtypeのフォルダ) と、参照中の自分の画像が入っている自分のフォルダ(フォームのアップロード先など)。
+//     マイドライブの直下は探さない。画像ファイルだけが対象。途中で止まっても探した範囲は覚えておく(ORGANIZE_SOURCES)。
+//     移動の直前にシートを読み直し、その間に使われ始めた画像は「未使用」へ動かさない。
+//   動かさないもの: 自分のファイルでないもの / typeが空の行だけで使われている画像 / 見つからない・ゴミ箱の画像。
+//   手動実行では、先に件数を出して確認する(「はい」のときだけ移動。ファイルごとの一覧は実行ログ)。
+//   6分を超えるぶんは続き実行。何度実行しても、移動済みのものは飛ばして続きから進む。
+// ==========================================
+const ORGANIZE_HANDLER = 'organizePhotosContinue';
+const MAX_ORGANIZE_CONTINUES = 30;     // 続き実行の安全上限
+const ORGANIZE_TIME_LIMIT_MS = 280000; // 実行開始からこの時間を過ぎたら、新しい移動に着手しない(確認画面を待つ時間も含む)
+const ORGANIZE_SAFETY_TRIGGER_MS = 8 * 60 * 1000;
+const PHOTO_UNUSED_NAME = '未使用';
+
+function clearOrganizeTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === ORGANIZE_HANDLER) ScriptApp.deleteTrigger(t);
+  });
+}
+
+// シート1 → 仕分けの順に画像欄を読み、ドライブのファイルID → type を返す。
+//   同じ画像が複数の行にあれば最初に見つかった行のtype(その行のtypeが空なら、後の行のtypeで補う)
+function collectPhotoRefs_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const refs = new Map();
+  for (const name of [SHEET_MAIN, SHEET_SORT]) {
+    const sh = ss.getSheetByName(name);
+    if (!sh || sh.getLastRow() < 2) continue;
+    sh.getRange(2, 1, sh.getLastRow() - 1, COL.IMG).getValues().forEach(r => {
+      const t = String(r[COL.TYPE - 1] || '').trim();
+      const type = TYPE_LIST.indexOf(t) >= 0 ? t : '';
+      String(r[COL.IMG - 1] || '').split(',').forEach(u => {
+        const id = extractDriveId_(u.trim());
+        if (!id) return;
+        if (!refs.has(id) || (!refs.get(id) && type)) refs.set(id, type);
+      });
+    });
+  }
+  return refs;
+}
+
+// 移動の計画を立てる(ここではドライブを変更しない。フォルダも作らない)
+function buildOrganizePlan_() {
+  const refs = collectPhotoRefs_();
+  const rootIt = DriveApp.getFoldersByName(PHOTO_FOLDER_NAME);
+  const root = rootIt.hasNext() ? rootIt.next() : null;
+  const dest = {};
+  TYPE_LIST.concat([PHOTO_UNUSED_NAME]).forEach(k => { dest[k] = root ? findChildFolder_(root, k) : null; });
+  const unusedId = dest[PHOTO_UNUSED_NAME] ? dest[PHOTO_UNUSED_NAME].getId() : '';
+  const myDriveId = DriveApp.getRootFolder().getId();
+
+  const plan = { moves: [], already: 0, noType: 0, notMine: 0, missing: 0, sources: {}, scanIds: [] };
+  const planned = {};
+  const scan = new Map(); // 未使用を探すフォルダ: ID → フォルダ
+  if (root) scan.set(root.getId(), root);
+  TYPE_LIST.forEach(k => { if (dest[k]) scan.set(dest[k].getId(), dest[k]); });
+  // 前回の途中までに探したフォルダ(使われている画像を移したあとでも、残りの未使用を見失わないように)
+  String(PropertiesService.getScriptProperties().getProperty('ORGANIZE_SOURCES') || '').split(',').filter(Boolean).forEach(fid => {
+    if (scan.has(fid) || fid === unusedId || fid === myDriveId) return;
+    try { scan.set(fid, DriveApp.getFolderById(fid)); } catch (e) { /* 消えたフォルダは無視 */ }
+  });
+
+  refs.forEach((type, id) => {
+    let file;
+    try {
+      file = DriveApp.getFileById(id);
+      if (file.isTrashed()) { plan.missing++; return; }
+    } catch (e) {
+      plan.missing++;
+      return;
+    }
+    const parents = parentFolders_(file);
+    const mine = isMine_(file);
+    if (mine) {
+      parents.forEach(p => {
+        const pid = p.getId();
+        if (pid !== myDriveId && pid !== unusedId && !scan.has(pid) && isMine_(p)) scan.set(pid, p);
+      });
+    }
+    if (!type) { plan.noType++; return; }
+    if (!mine) { plan.notMine++; return; }
+    if (dest[type] && parents.some(p => p.getId() === dest[type].getId())) { plan.already++; return; }
+    planned[id] = true;
+    plan.moves.push({ file: file, name: file.getName(), from: parents.map(p => p.getName()).join(' / ') || '(場所なし)', to: type });
+  });
+
+  plan.scanIds = Array.from(scan.keys());
+  scan.forEach(folder => {
+    const it = folder.getFiles();
+    while (it.hasNext()) {
+      const f = it.next();
+      const id = f.getId();
+      if (refs.has(id) || planned[id]) continue;
+      if (String(f.getMimeType() || '').indexOf('image/') !== 0) continue;
+      if (f.isTrashed()) continue;
+      if (!isMine_(f)) { plan.notMine++; continue; }
+      planned[id] = true;
+      plan.moves.push({ file: f, name: f.getName(), from: folder.getName(), to: PHOTO_UNUSED_NAME });
+      plan.sources[folder.getName()] = (plan.sources[folder.getName()] || 0) + 1;
+    }
+  });
+  return plan;
+}
+
+function describeOrganizePlan_(plan) {
+  const by = {};
+  plan.moves.forEach(m => { by[m.to] = (by[m.to] || 0) + 1; });
+  const typeLine = TYPE_LIST.map(t => `${t} ${by[t] || 0}枚`).join(' / ');
+  const src = Object.keys(plan.sources).map(k => `  ・${k}: ${plan.sources[k]}枚`).join('\n');
+  return `【タブ別フォルダへ移動】${typeLine}\n` +
+    `【未使用へ移動】${by[PHOTO_UNUSED_NAME] || 0}枚` + (src ? `(元のフォルダ)\n${src}` : '') + '\n' +
+    `【移動しない】すでに正しい場所 ${plan.already}枚 / typeが空の行の画像 ${plan.noType}枚 / 自分のファイルでない ${plan.notMine}枚 / 見つからない・ゴミ箱 ${plan.missing}枚`;
+}
+
+// 計画どおりに移動する(時間の上限まで)
+function runOrganizePlan_(plan, start) {
+  const done = { moved: 0, failed: 0, skipped: 0, timedOut: false, daily: false };
+  const folders = {};
+  const refsNow = collectPhotoRefs_(); // 確認画面を待つ間に使われ始めた画像を「未使用」へ動かさないよう、読み直す
+  for (const m of plan.moves) {
+    if (Date.now() - start > ORGANIZE_TIME_LIMIT_MS) { done.timedOut = true; break; }
+    if (m.to === PHOTO_UNUSED_NAME && refsNow.has(m.file.getId())) { done.skipped++; continue; }
+    try {
+      if (!folders[m.to]) {
+        folders[m.to] = m.to === PHOTO_UNUSED_NAME ? getChildFolder_(getPhotoFolder_(''), PHOTO_UNUSED_NAME) : getPhotoFolder_(m.to);
+      }
+      m.file.moveTo(folders[m.to]);
+      if (m.to !== PHOTO_UNUSED_NAME) m.file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); // 画面に出し続ける
+      console.log(`移動: ${m.name}  ${m.from} → ${m.to}`);
+      done.moved++;
+    } catch (e) {
+      done.failed++;
+      console.error(`移動できませんでした: ${m.name}: ${String(e)}`);
+      if (driveFatalKind_(e) === 'daily') { done.daily = true; break; }
+    }
+  }
+  return done;
+}
+
+function organizePhotosContinue() {
+  organizePhotosByType(true);
+}
+
+function organizePhotosByType(isBackground) {
+  const background = isBackground === true;
+  const start = Date.now();
+
+  if (!background) {
+    const ui = SpreadsheetApp.getUi(); // 画面が使えるのは手動実行のときだけ
+    const plan = buildOrganizePlan_();
+    const summary = describeOrganizePlan_(plan);
+    console.log('[整理の計画]\n' + summary);
+    plan.moves.forEach(m => console.log(`予定: ${m.name}  ${m.from} → ${m.to}`));
+    if (plan.moves.length === 0) {
+      ui.alert('🗂 写真をタブ別フォルダに整理', '移動するものはありませんでした。\n\n' + summary, ui.ButtonSet.OK);
+      return;
+    }
+    const ans = ui.alert('🗂 写真をタブ別フォルダに整理',
+      `「${PHOTO_FOLDER_NAME}」の中に、タブ別(${TYPE_LIST.join('・')})と「${PHOTO_UNUSED_NAME}」のフォルダを作り、画像を移します。\n` +
+      'ファイルのIDは変わらないので、シートのURLはそのまま使えます(シートは書き換えません)。使われている画像は「リンクを知っている全員が閲覧可」を付け直します。\n' +
+      '「未使用」の元のフォルダに、関係のないフォルダ(個人のアルバムなど)が入っていないか確認してください。\n\n' +
+      summary + '\n\nファイルごとの一覧は、Apps Script の実行ログに出ています。移動しますか?',
+      ui.ButtonSet.YES_NO);
+    if (ans !== ui.Button.YES) return;
+    organizeWithLock_(plan, start, false);
+    return;
+  }
+  organizeWithLock_(null, start, true);
+}
+
+function organizeWithLock_(plan, start, background) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    if (background) {
+      // 続き実行が他の処理とぶつかったときは、あとでもう一度(回数の上限は共通)
+      const props = PropertiesService.getScriptProperties();
+      const c = Number(props.getProperty('ORGANIZE_COUNT') || 0);
+      clearOrganizeTriggers_();
+      if (c < MAX_ORGANIZE_CONTINUES) {
+        props.setProperty('ORGANIZE_COUNT', String(c + 1));
+        ScriptApp.newTrigger(ORGANIZE_HANDLER).timeBased().after(60 * 1000).create();
+      }
+    } else {
+      Browser.msgBox('別の処理が実行中です。少し待ってからやり直してください。');
+    }
+    return;
+  }
+  try {
+    const props = PropertiesService.getScriptProperties();
+    clearOrganizeTriggers_();
+    if (!background) props.deleteProperty('ORGANIZE_COUNT');
+
+    // 保険: 6分で強制終了されても続くよう、続き実行を先に予約しておく(正常に終われば下で消す)
+    const cont = Number(props.getProperty('ORGANIZE_COUNT') || 0);
+    if (cont < MAX_ORGANIZE_CONTINUES) {
+      props.setProperty('ORGANIZE_COUNT', String(cont + 1));
+      ScriptApp.newTrigger(ORGANIZE_HANDLER).timeBased().after(ORGANIZE_SAFETY_TRIGGER_MS).create();
+    }
+
+    const p = plan || buildOrganizePlan_();
+    props.setProperty('ORGANIZE_SOURCES', p.scanIds.join(','));
+    const r = runOrganizePlan_(p, start);
+    const left = p.moves.length - r.moved - r.failed - r.skipped;
+
+    clearOrganizeTriggers_();
+    let again = false;
+    if (r.timedOut && !r.daily && left > 0 && cont < MAX_ORGANIZE_CONTINUES) {
+      ScriptApp.newTrigger(ORGANIZE_HANDLER).timeBased().after(60 * 1000).create();
+      again = true;
+    }
+    if (!again) props.deleteProperty('ORGANIZE_COUNT');
+    if (!again && left === 0) props.deleteProperty('ORGANIZE_SOURCES');
+
+    const msg = `移動 ${r.moved}枚 / 移動できなかった ${r.failed}枚 / 残り ${left}枚` +
+      (r.skipped > 0 ? ` / 使われ始めたので未使用へ動かさなかった ${r.skipped}枚` : '') +
+      (again ? '(1分後に続きを自動実行します)' : '') +
+      (r.daily ? '\n※ Googleのドライブ操作の1日の上限に達しました。翌日にもう一度実行してください(続きから再開します)。' : '') +
+      (r.failed > 0 ? '\n※ 移動できなかった画像は、実行ログを確認してください(もう一度実行すると再挑戦します)。' : '');
+    console.log(msg);
+    try {
+      if (background) SpreadsheetApp.getActiveSpreadsheet().toast(msg, '写真の整理', 10);
+      else Browser.msgBox(msg);
+    } catch (e) { /* 画面が使えない実行では無視 */ }
+  } finally {
+    lock.releaseLock();
+  }
+}
 
 function buildPhotoPickerHtml_(ctx) {
   const json = JSON.stringify(ctx).replace(/</g, '\\u003c');
@@ -1478,6 +1781,7 @@ function onFormSubmit(e) {
           const file = DriveApp.getFileById(fileId);
           file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
           finalPhotoUrl = 'https://drive.google.com/thumbnail?sz=w800&id=' + fileId;
+          moveFileToTypeFolder_(file, type); // えらんで_写真/<type> へ移す(失敗しても登録は続ける)
         } catch (error) { finalPhotoUrl = 'エラー: 画像の権限変更に失敗しました'; }
       }
     }

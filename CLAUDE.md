@@ -29,6 +29,7 @@
 - 列構成(シート1・仕分け共通): A type / B title / C img / D category / E comment / F website / G address / H hide / I map_url / J age_limit / K gtypes / L status / M lat / N lng(仕分けのみ O 登録状態)。GASは列番号で参照する(`COL` 定数)。
 - 保存リストの取り込みは3シート・2段階: 取り込み(CSV貼付) →①→ 仕分け(人力で整理) →③→ シート1。入口はメニュー「▶ 取り込みを進める」(作業シートにデータが残っていれば途中とみなし、続きの段階を判定する)。詳細は @setting.md。
 - 重複判定は座標の距離 `DUP_DISTANCE_M`(50m)。場所IDが同じ/店名が同じ相手を距離で判定し、座標が不明な同名は保留にする。
+- 写真はドライブの `えらんで_写真/<type>` に置く(未使用は `えらんで_写真/未使用`)。既存分の整理はメニュー「🗂 写真をタブ別フォルダに整理」(`organizePhotosByType`)。移動してもファイルIDは変わらないので、画像欄のURLは書き換えない。
 - 写真の手動追加はメニュー「🖼 写真を探す」(`openPhotoPicker` → ダイアログ → `findImageCandidates` / `saveSelectedImages`)。画像はドライブに保存してサムネイルURLを画像欄に書く。他サイトの画像を扱うため著作権に注意。
 - 6分制限: `TIME_LIMIT_MS` で新しい行への着手を止め、未処理が残る間は続き実行トリガー(1つだけ・自動削除)で再開する。`LockService` で二重実行を防ぐ。
 - `status` 列は公開CSVに出る。APIのエラー文(URL・キーが混ざりうる)をシートに書かない(例外の詳細は `console.error` のみ)。
