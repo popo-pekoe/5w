@@ -142,7 +142,7 @@ function load(sheets, ui = {}) {
     ? Object.keys(ui.hooks).map(k => `${k}=hooks.${k};`).join('\n')
     : '';
   const fn = new Function(...Object.keys(env),
-    SRC + '\n' + stubs + '\nreturn {registerFromSorting, importSavedList, importWizard, clearWorkSheets, findImageCandidates, saveSelectedImages, extractImageUrls_, resolveUrl_, openPhotoPicker, buildPhotoPickerHtml_, restoreCommentsFromImport, joinComment_, migratePhotosToDrive, fetchPlaceData, organizePhotosByType, onFormSubmit};');
+    SRC + '\n' + stubs + '\nreturn {registerFromSorting, importSavedList, importWizard, clearWorkSheets, findImageCandidates, saveSelectedImages, extractImageUrls_, resolveUrl_, openPhotoPicker, buildPhotoPickerHtml_, restoreCommentsFromImport, joinComment_, migratePhotosToDrive, fetchPlaceData, organizePhotosByType, onFormSubmit, buildOrganizePlan_};');
   return { api: fn(...Object.values(env)), log };
 }
 
@@ -553,10 +553,25 @@ test('写真の整理: 「はい」でタブ別・未使用へ移し、シート
   assert.deepStrictEqual(fx.main.g.map(r => r[2]).concat(fx.sort.g.map(r => r[2])), imgs, 'シートは変えない');
   assert.ok(log.some(l => l.startsWith('msg:移動 8枚 / 移動できなかった 0枚 / 残り 0枚')), log.join('|'));
   assert.ok(!log.some(l => l.endsWith(':60000')), '終わったので続き実行は作らない');
-  // 2回目は何もしない
+  // 2回目は何もしない。整理済みの画像は1枚ずつ問い合わせない(6分を超えないように)
+  let lookups = 0;
+  const orig = fx.drive.getFileById;
+  fx.drive.getFileById = (id) => { lookups++; return orig(id); };
   const { api: api2, log: log2 } = load({ 'シート1': fx.main, '仕分け': fx.sort }, { drive: fx.drive });
   api2.organizePhotosByType();
-  assert.ok(log2.some(l => l.startsWith('alertBody:移動するものはありませんでした')), log2.join('|'));
+  assert.ok(log2.some(l => l.startsWith('alertBody:移動するものはありませんでした(整理は完了しています)')), log2.join('|'));
+  assert.ok(lookups <= 2, '問い合わせはえらんで_写真の外の画像だけ(他人の画像・消えた画像): ' + lookups);
+});
+
+test('写真の整理: 計画の時間を過ぎたら途中で打ち切り、未使用の判定はしない', () => {
+  const fx = organizeFixture();
+  const { api } = load({ 'シート1': fx.main, '仕分け': fx.sort }, { drive: fx.drive });
+  const plan = api.buildOrganizePlan_(Date.now() - 1);
+  assert.strictEqual(plan.partial, true);
+  assert.ok(!plan.moves.some(m => m.to === '未使用'), '使われている画像を調べ終わる前に未使用を決めない');
+  const full = api.buildOrganizePlan_(Date.now() + 60000);
+  assert.strictEqual(full.partial, false);
+  assert.strictEqual(full.moves.filter(m => m.to === '未使用').length, 2);
 });
 
 test('写真の整理: 移動に失敗したものは数えて、他は続ける', () => {

@@ -1,4 +1,4 @@
-// GAS Version 1.47 (v1.47: 写真をタブ別フォルダ(えらんで_写真/<type>)に保存・「写真をタブ別フォルダに整理」メニュー / v1.46: 「その他」タブ(type=other)を追加 / v1.45: 写真移行の続き実行が動かない不具合(トリガーでgetUiを呼んでいた)を修正・6分で強制終了されても続くよう先に予約・着手を止める時間を短縮 / v1.44: 写真保存(v1.41〜v1.43)とGeocoding修正を統合 / v1.41: Geocodingの拒否で取得全体を止めない(リモート側) / 写真v1.43: 新規取得の写真をその場でドライブに保存(URL失効対策・枚数は PLACE_PHOTO_COUNT) / 写真v1.42: 写真移行でドライブ容量不足・1日の上限を見分けて即停止 / 写真v1.41: Google写真URLをドライブへ移行 / v1.36: 仕分けシート・2段階の取り込み・座標(lat/lng)による重複判定 / v1.37: 距離50m(ID一致も距離で判定)・作業シートを空にするメニュー / v1.38: 取り込みを進める(途中なら続きから) / v1.39: 写真を探す(URLから画像の候補を選んで保存) / v1.40: メモとコメントを両方残す・コメント補完)
+// GAS Version 1.48 (v1.48: 写真の整理で計画づくりが6分を超える問題を修正(フォルダの一覧でまとめて判定・時間の上限) / v1.47: 写真をタブ別フォルダ(えらんで_写真/<type>)に保存・「写真をタブ別フォルダに整理」メニュー / v1.46: 「その他」タブ(type=other)を追加 / v1.45: 写真移行の続き実行が動かない不具合(トリガーでgetUiを呼んでいた)を修正・6分で強制終了されても続くよう先に予約・着手を止める時間を短縮 / v1.44: 写真保存(v1.41〜v1.43)とGeocoding修正を統合 / v1.41: Geocodingの拒否で取得全体を止めない(リモート側) / 写真v1.43: 新規取得の写真をその場でドライブに保存(URL失効対策・枚数は PLACE_PHOTO_COUNT) / 写真v1.42: 写真移行でドライブ容量不足・1日の上限を見分けて即停止 / 写真v1.41: Google写真URLをドライブへ移行 / v1.36: 仕分けシート・2段階の取り込み・座標(lat/lng)による重複判定 / v1.37: 距離50m(ID一致も距離で判定)・作業シートを空にするメニュー / v1.38: 取り込みを進める(途中なら続きから) / v1.39: 写真を探す(URLから画像の候補を選んで保存) / v1.40: メモとコメントを両方残す・コメント補完)
 // v1.34: 座標を地図の表示中心ではなく場所のピンから取得
 //
 // 取り込みの流れ:
@@ -1450,6 +1450,7 @@ function migratePhotosToDrive(isBackground) {
 const ORGANIZE_HANDLER = 'organizePhotosContinue';
 const MAX_ORGANIZE_CONTINUES = 30;     // 続き実行の安全上限
 const ORGANIZE_TIME_LIMIT_MS = 280000; // 実行開始からこの時間を過ぎたら、新しい移動に着手しない(確認画面を待つ時間も含む)
+const ORGANIZE_PLAN_LIMIT_MS = 150000; // 計画を立てるのに使ってよい時間(残りは次回)
 const ORGANIZE_SAFETY_TRIGGER_MS = 8 * 60 * 1000;
 const PHOTO_UNUSED_NAME = '未使用';
 
@@ -1480,8 +1481,10 @@ function collectPhotoRefs_() {
   return refs;
 }
 
-// 移動の計画を立てる(ここではドライブを変更しない。フォルダも作らない)
-function buildOrganizePlan_() {
+// 移動の計画を立てる(ここではドライブを変更しない。フォルダも作らない)。
+//   速くするため、えらんで_写真(直下・typeのフォルダ・未使用)の中身は一覧でまとめて読み、整理済みの画像は1枚ずつ問い合わせない。
+//   deadline(時刻)を過ぎたら途中で打ち切り、plan.partial を立てる(残りは次回の実行で続ける)
+function buildOrganizePlan_(deadline) {
   const refs = collectPhotoRefs_();
   const rootIt = DriveApp.getFoldersByName(PHOTO_FOLDER_NAME);
   const root = rootIt.hasNext() ? rootIt.next() : null;
@@ -1489,26 +1492,50 @@ function buildOrganizePlan_() {
   TYPE_LIST.concat([PHOTO_UNUSED_NAME]).forEach(k => { dest[k] = root ? findChildFolder_(root, k) : null; });
   const unusedId = dest[PHOTO_UNUSED_NAME] ? dest[PHOTO_UNUSED_NAME].getId() : '';
   const myDriveId = DriveApp.getRootFolder().getId();
+  const late = () => deadline && Date.now() > deadline;
 
-  const plan = { moves: [], already: 0, noType: 0, notMine: 0, missing: 0, sources: {}, scanIds: [] };
+  const plan = { moves: [], already: 0, noType: 0, notMine: 0, missing: 0, sources: {}, scanIds: [], partial: false };
   const planned = {};
-  const scan = new Map(); // 未使用を探すフォルダ: ID → フォルダ
-  if (root) scan.set(root.getId(), root);
-  TYPE_LIST.forEach(k => { if (dest[k]) scan.set(dest[k].getId(), dest[k]); });
-  // 前回の途中までに探したフォルダ(使われている画像を移したあとでも、残りの未使用を見失わないように)
+
+  // 1. えらんで_写真 の中身を一覧で読む: ファイルID → {file, key(''=直下 / type / 未使用), folder}
+  const tree = new Map();
+  const treeFolders = [];
+  if (root) treeFolders.push([root, '']);
+  TYPE_LIST.concat([PHOTO_UNUSED_NAME]).forEach(k => { if (dest[k]) treeFolders.push([dest[k], k]); });
+  for (const [folder, key] of treeFolders) {
+    const it = folder.getFiles();
+    while (it.hasNext()) {
+      const f = it.next();
+      const id = f.getId();
+      if (!tree.has(id)) tree.set(id, { file: f, key: key, folder: folder });
+    }
+  }
+
+  // 2. 使われている画像
+  const scan = new Map(); // えらんで_写真 の外で、未使用を探すフォルダ: ID → フォルダ
   String(PropertiesService.getScriptProperties().getProperty('ORGANIZE_SOURCES') || '').split(',').filter(Boolean).forEach(fid => {
-    if (scan.has(fid) || fid === unusedId || fid === myDriveId) return;
+    if (scan.has(fid) || fid === unusedId || fid === myDriveId || treeFolders.some(([f]) => f.getId() === fid)) return;
     try { scan.set(fid, DriveApp.getFolderById(fid)); } catch (e) { /* 消えたフォルダは無視 */ }
   });
-
-  refs.forEach((type, id) => {
+  for (const [id, type] of refs) {
+    if (late()) { plan.partial = true; break; }
+    const t = tree.get(id);
+    if (t) {
+      if (!type) { plan.noType++; continue; }
+      if (t.key === type) { plan.already++; continue; }          // 整理済み(問い合わせなし)
+      if (!isMine_(t.file)) { plan.notMine++; continue; }
+      planned[id] = true;
+      plan.moves.push({ file: t.file, name: t.file.getName(), from: t.folder.getName(), to: type });
+      continue;
+    }
+    // えらんで_写真 の外にある画像(フォームのアップロード先・マイドライブ直下など)
     let file;
     try {
       file = DriveApp.getFileById(id);
-      if (file.isTrashed()) { plan.missing++; return; }
+      if (file.isTrashed()) { plan.missing++; continue; }
     } catch (e) {
       plan.missing++;
-      return;
+      continue;
     }
     const parents = parentFolders_(file);
     const mine = isMine_(file);
@@ -1518,28 +1545,38 @@ function buildOrganizePlan_() {
         if (pid !== myDriveId && pid !== unusedId && !scan.has(pid) && isMine_(p)) scan.set(pid, p);
       });
     }
-    if (!type) { plan.noType++; return; }
-    if (!mine) { plan.notMine++; return; }
-    if (dest[type] && parents.some(p => p.getId() === dest[type].getId())) { plan.already++; return; }
+    if (!type) { plan.noType++; continue; }
+    if (!mine) { plan.notMine++; continue; }
     planned[id] = true;
     plan.moves.push({ file: file, name: file.getName(), from: parents.map(p => p.getName()).join(' / ') || '(場所なし)', to: type });
-  });
-
+  }
   plan.scanIds = Array.from(scan.keys());
-  scan.forEach(folder => {
+  if (plan.partial) return plan; // 使われている画像を調べ終わるまでは、未使用の判定をしない(取り違えを防ぐ)
+
+  // 3. 使われていない画像 → 未使用(えらんで_写真 の直下・typeのフォルダ と、外の探すフォルダ)
+  const addUnused = (f, folderName) => {
+    if (String(f.getMimeType() || '').indexOf('image/') !== 0) return;
+    if (f.isTrashed()) return;
+    if (!isMine_(f)) { plan.notMine++; return; }
+    planned[f.getId()] = true;
+    plan.moves.push({ file: f, name: f.getName(), from: folderName, to: PHOTO_UNUSED_NAME });
+    plan.sources[folderName] = (plan.sources[folderName] || 0) + 1;
+  };
+  for (const [id, t] of tree) {
+    if (late()) { plan.partial = true; return plan; }
+    if (t.key === PHOTO_UNUSED_NAME || refs.has(id) || planned[id]) continue;
+    addUnused(t.file, t.folder.getName());
+  }
+  for (const folder of scan.values()) {
     const it = folder.getFiles();
     while (it.hasNext()) {
+      if (late()) { plan.partial = true; return plan; }
       const f = it.next();
       const id = f.getId();
-      if (refs.has(id) || planned[id]) continue;
-      if (String(f.getMimeType() || '').indexOf('image/') !== 0) continue;
-      if (f.isTrashed()) continue;
-      if (!isMine_(f)) { plan.notMine++; continue; }
-      planned[id] = true;
-      plan.moves.push({ file: f, name: f.getName(), from: folder.getName(), to: PHOTO_UNUSED_NAME });
-      plan.sources[folder.getName()] = (plan.sources[folder.getName()] || 0) + 1;
+      if (refs.has(id) || planned[id] || tree.has(id)) continue;
+      addUnused(f, folder.getName());
     }
-  });
+  }
   return plan;
 }
 
@@ -1550,7 +1587,8 @@ function describeOrganizePlan_(plan) {
   const src = Object.keys(plan.sources).map(k => `  ・${k}: ${plan.sources[k]}枚`).join('\n');
   return `【タブ別フォルダへ移動】${typeLine}\n` +
     `【未使用へ移動】${by[PHOTO_UNUSED_NAME] || 0}枚` + (src ? `(元のフォルダ)\n${src}` : '') + '\n' +
-    `【移動しない】すでに正しい場所 ${plan.already}枚 / typeが空の行の画像 ${plan.noType}枚 / 自分のファイルでない ${plan.notMine}枚 / 見つからない・ゴミ箱 ${plan.missing}枚`;
+    `【移動しない】すでに正しい場所 ${plan.already}枚 / typeが空の行の画像 ${plan.noType}枚 / 自分のファイルでない ${plan.notMine}枚 / 見つからない・ゴミ箱 ${plan.missing}枚` +
+    (plan.partial ? '\n※ 時間内に全部を調べきれませんでした。ここまでの分を移します。残りは、もう一度実行すると続きから調べます。' : '');
 }
 
 // 計画どおりに移動する(時間の上限まで)
@@ -1588,12 +1626,12 @@ function organizePhotosByType(isBackground) {
 
   if (!background) {
     const ui = SpreadsheetApp.getUi(); // 画面が使えるのは手動実行のときだけ
-    const plan = buildOrganizePlan_();
+    const plan = buildOrganizePlan_(start + ORGANIZE_PLAN_LIMIT_MS);
     const summary = describeOrganizePlan_(plan);
     console.log('[整理の計画]\n' + summary);
     plan.moves.forEach(m => console.log(`予定: ${m.name}  ${m.from} → ${m.to}`));
     if (plan.moves.length === 0) {
-      ui.alert('🗂 写真をタブ別フォルダに整理', '移動するものはありませんでした。\n\n' + summary, ui.ButtonSet.OK);
+      ui.alert('🗂 写真をタブ別フォルダに整理', (plan.partial ? 'ここまでに移動するものはありませんでした。' : '移動するものはありませんでした(整理は完了しています)。') + '\n\n' + summary, ui.ButtonSet.OK);
       return;
     }
     const ans = ui.alert('🗂 写真をタブ別フォルダに整理',
@@ -1638,23 +1676,24 @@ function organizeWithLock_(plan, start, background) {
       ScriptApp.newTrigger(ORGANIZE_HANDLER).timeBased().after(ORGANIZE_SAFETY_TRIGGER_MS).create();
     }
 
-    const p = plan || buildOrganizePlan_();
+    const p = plan || buildOrganizePlan_(start + ORGANIZE_PLAN_LIMIT_MS);
     props.setProperty('ORGANIZE_SOURCES', p.scanIds.join(','));
     const r = runOrganizePlan_(p, start);
     const left = p.moves.length - r.moved - r.failed - r.skipped;
 
     clearOrganizeTriggers_();
     let again = false;
-    if (r.timedOut && !r.daily && left > 0 && cont < MAX_ORGANIZE_CONTINUES) {
+    if ((r.timedOut || (p.partial && p.moves.length > 0)) && !r.daily && cont < MAX_ORGANIZE_CONTINUES) {
       ScriptApp.newTrigger(ORGANIZE_HANDLER).timeBased().after(60 * 1000).create();
       again = true;
     }
     if (!again) props.deleteProperty('ORGANIZE_COUNT');
-    if (!again && left === 0) props.deleteProperty('ORGANIZE_SOURCES');
+    if (!again && left === 0 && !p.partial) props.deleteProperty('ORGANIZE_SOURCES');
 
     const msg = `移動 ${r.moved}枚 / 移動できなかった ${r.failed}枚 / 残り ${left}枚` +
       (r.skipped > 0 ? ` / 使われ始めたので未使用へ動かさなかった ${r.skipped}枚` : '') +
       (again ? '(1分後に続きを自動実行します)' : '') +
+      (p.partial && !again ? '\n※ まだ調べきれていない画像があります。もう一度実行してください。' : '') +
       (r.daily ? '\n※ Googleのドライブ操作の1日の上限に達しました。翌日にもう一度実行してください(続きから再開します)。' : '') +
       (r.failed > 0 ? '\n※ 移動できなかった画像は、実行ログを確認してください(もう一度実行すると再挑戦します)。' : '');
     console.log(msg);
