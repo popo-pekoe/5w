@@ -1,5 +1,5 @@
 <!-- ========================================== -->
-<!-- Version: 1.17 (v1.16: 「その他」タブ追加 / 写真なし等を画像扱いにしない・innerHTMLに入れる文字列をエスケープ / v1.15: あそぶ(play)タブ削除・お出かけを初期タブに) -->
+<!-- Version: 1.18 (v1.18: トップへ戻る🏠ボタン / v1.16: 「その他」タブ追加 / 写真なし等を画像扱いにしない・innerHTMLに入れる文字列をエスケープ / v1.15: あそぶ(play)タブ削除・お出かけを初期タブに) -->
 <!-- ========================================== -->
 <!DOCTYPE html>
 <html lang="ja">
@@ -214,7 +214,7 @@
         </div>
     </div>
 
-    <div class="version-display">v1.17</div>
+    <div class="version-display">v1.18</div>
 
 <script>
     const spreadsheetUrl = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vQERcgQgCQVotbFi5IGy_djP50D3c59AHsR6q5X2PE4Wzpeb8WDwiTvQV3kDF-Z7jFBnBhuxtu9CY7P/pub?output=csv';
@@ -735,5 +735,7 @@
     window.onload = loadData;
 </script>
 
+<style>/* home button space */h1{margin-top:44px}</style>
+<script src="https://popo-pekoe.github.io/home.js" defer></script>
 </body>
 </html>
