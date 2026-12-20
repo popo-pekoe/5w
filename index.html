@@ -1,5 +1,5 @@
 <!-- ========================================== -->
-<!-- Version: 1.18 (v1.18: トップへ戻る🏠ボタン / v1.16: 「その他」タブ追加 / 写真なし等を画像扱いにしない・innerHTMLに入れる文字列をエスケープ / v1.15: あそぶ(play)タブ削除・お出かけを初期タブに) -->
+<!-- Version: 1.19 (v1.19: 写真は画面の近くだけ読み込む・失敗したら読み直す / v1.18: トップへ戻る🏠ボタン / v1.16: 「その他」タブ追加 / 写真なし等を画像扱いにしない・innerHTMLに入れる文字列をエスケープ / v1.15: あそぶ(play)タブ削除・お出かけを初期タブに) -->
 <!-- ========================================== -->
 <!DOCTYPE html>
 <html lang="ja">
@@ -214,7 +214,7 @@
         </div>
     </div>
 
-    <div class="version-display">v1.18</div>
+    <div class="version-display">v1.19</div>
 
 <script>
     const spreadsheetUrl = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vQERcgQgCQVotbFi5IGy_djP50D3c59AHsR6q5X2PE4Wzpeb8WDwiTvQV3kDF-Z7jFBnBhuxtu9CY7P/pub?output=csv';
@@ -401,6 +401,20 @@
         });
     }
 
+    // 一度にたくさん読むと接続を切られて写真が出ないことがあるので、少し待って読み直す(3回まで)
+    const RETRY_WAIT = [1000, 3000, 8000];
+    document.addEventListener('error', e => {
+        const img = e.target;
+        if (img.tagName !== 'IMG') return;
+        const src = img.getAttribute('src');
+        if (!src) return;
+        if (img.dataset.retrySrc !== src) { img.dataset.retrySrc = src; img.dataset.retry = 0; }
+        const n = Number(img.dataset.retry);
+        if (n >= RETRY_WAIT.length) return;
+        img.dataset.retry = n + 1;
+        setTimeout(() => { if (img.getAttribute('src') === src) img.src = src; }, RETRY_WAIT[n] + Math.random() * 1000);
+    }, true); // imgのerrorは伝わらないので捕獲の段階で受ける
+
     function renderCards() {
         const grid = document.getElementById('cardGrid');
         grid.innerHTML = '';
@@ -448,7 +462,7 @@
                 </button>
                 ${overlayHtml}
                 <div ${clickAction}>
-                    <img src="${esc(thumbImg)}" alt="${esc(item.title)}">
+                    <img loading="lazy" decoding="async" src="${esc(thumbImg)}" alt="${esc(item.title)}">
                     <div class="card-info">
                         <div class="card-meta">
                             ${item.category ? `<span class="card-category">${esc(item.category)}</span>` : ''}
